@@ -101,6 +101,18 @@ def main(argv: list[str] | None = None) -> int:
     best.add_argument("--output", type=Path, default=None)
     best.add_argument("--upto-round", type=int, default=None)
 
+    sub.add_parser("releases", help="show the currently published release")
+
+    publish = sub.add_parser(
+        "publish", help="publish an accepted round at the fixed /release URL"
+    )
+    publish.add_argument("--round", type=int, required=True)
+
+    released = sub.add_parser(
+        "release", help="download the currently published weight"
+    )
+    released.add_argument("--output", type=Path, default=None)
+
     args = parser.parse_args(argv)
     base = args.base_url
 
@@ -139,6 +151,28 @@ def main(argv: list[str] | None = None) -> int:
         if not 200 <= status < 300:
             return _print(status, payload, True)
         output = args.output or Path(_filename_from(headers) or "best.bin")
+        output.write_bytes(payload)
+        print(f"wrote {len(payload)} bytes to {output}")
+        return 0
+
+    if args.command == "releases":
+        status, body, _ = _request(base, "GET", "/releases")
+        return _print(status, body, args.json)
+
+    if args.command == "publish":
+        body = json.dumps({"round": args.round}).encode()
+        status, payload, _ = _request(
+            base, "POST", "/releases", body, "application/json"
+        )
+        return _print(status, payload, args.json)
+
+    if args.command == "release":
+        status, payload, headers = _request(base, "GET", "/release")
+        if not 200 <= status < 300:
+            return _print(status, payload, True)
+        output = args.output or Path(
+            _filename_from(headers) or "release.bin"
+        )
         output.write_bytes(payload)
         print(f"wrote {len(payload)} bytes to {output}")
         return 0

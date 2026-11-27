@@ -8,9 +8,16 @@ can arrive concurrently and out of order. The service judges rounds as a
 contiguous prefix, keeps only the best weight, and stops training once the best
 loss has not improved for `PATIENCE` judged rounds.
 
+A maintainer separately *publishes* an accepted round for the deployment side.
+The deployment always pulls from one fixed URL (`/release`); a publish switches
+that URL only while the accepted round is still the training best. The
+published weight is kept as a hard link, so publishing never copies weight
+content and at most one extra weight is retained.
+
 State lives in SQLite plus the weight files on disk, so a restart picks up
 exactly where it left off: pending weights are still downloadable, reported-but-
-unjudged losses are judged, and the best weight stays downloadable after a stop.
+unjudged losses are judged, the best weight stays downloadable after a stop, and
+the published weight and its round are still served from the fixed URL.
 
 ## Run it
 
@@ -122,6 +129,54 @@ Errors: `409 round_already_submitted`, `409 out_of_order`,
 `404` when the overall best is newer than `N`, so a trainer that stopped at
 round `N` can verify it got the right artifact.
 
+### Release / deployment
+
+The deployment side never needs to know round numbers: it downloads from one
+stable URL and reads the round from the response headers.
+
+**`GET /release`** – the fixed download address for the currently published
+weight. It always streams whatever was last successfully published
+(`application/octet-stream`, with `X-Round`, `X-Release-Round`,
+`X-Release-Loss` headers). Before the first publish it returns `404
+no_release`. The URL itself never changes; a new publish only changes which
+weight it returns. A download that has already started keeps reading the
+complete old version after a switch, because the file is opened before the
+switch and unlinked files keep serving their open descriptor.
+
+**`GET /releases`** – metadata of the current release:
+
+```json
+{
+  "published": true,
+  "release": {
+    "round": 3,
+    "loss": 0.42,
+    "published_at": "2026-11-27T05:00:00.000000+00:00",
+    "download_url": "/release"
+  },
+  "best_round": 3
+}
+```
+
+Before any publish, `published` is `false` and `release` is `null`. The same
+object also appears as `release` in every `/status` snapshot.
+
+**`POST /releases`** – the maintainer publishes an accepted round. Send
+`{"round": 3}` as JSON, as form fields, or as `?round=3`. The round is
+published **only while it is still the current training best**; otherwise the
+request is rejected with `409 release_round_not_best` (or `409
+round_not_decided` before any round is judged) and the previously published
+weight keeps serving unchanged. On success the response is the `/status`
+snapshot plus `accepted`, `round`, and `switched` (`false` when re-publishing
+the round that is already live). Re-publishing the live round is idempotent.
+
+Publishing does not copy weight bytes: it creates a hard link to the retained
+weight under `releases/`. When training later refreshes its best or early-stops
+and drops that round, the published link keeps the weight available. When a
+new release replaces it, the old link is reclaimed only if training has already
+eliminated that round, so the store retains at most one weight beyond the
+training best.
+
 ### Validator
 
 **`GET /weights`** – weights still awaiting judgment. `?include_reported=false`
@@ -145,8 +200,13 @@ validator: GET  /weights/1
 validator: POST /loss {"round":1,"loss":0.93}
 trainer:   GET  /status               -> running, best_round=1
 ...
+maintainer: POST /releases {"round":1} -> 201 switched
+deploy:    GET  /release              -> round 1 weight (fixed URL)
+...
 trainer:   GET  /status               -> stopped, earliest_stop_round=7
 trainer:   GET  /best?upto_round=7    -> best weight
+maintainer: POST /releases {"round":7} -> switches /release only if 7 is best
+deploy:    GET  /release              -> new version; in-flight reads finish old
 ```
 
 There is a small CLI for this loop:
@@ -158,6 +218,9 @@ python -m app.client submit --round 1 epoch-1.pt
 python -m app.client report --round 1 --loss 0.93
 python -m app.client stop
 python -m app.client best --output best.pt
+python -m app.client releases
+python -m app.client publish --round 1
+python -m app.client release --output release.pt
 ```
 
 Set `--base-url` or `EARLY_STOP_URL` to point it elsewhere.
@@ -165,16 +228,40 @@ Set `--base-url` or `EARLY_STOP_URL` to point it elsewhere.
 ## Notes on durability
 
 * Every state change is a single SQLite transaction, so judging a report and
-  stopping the job cannot be split by a crash.
+  stopping the job cannot be split by a crash. A publish likewise validates the
+  gate, swaps the release row, and records the new pointer in one transaction:
+  a rejected or failed publish never touches the previous release.
 * On startup the database is the source of truth: rounds after the stop point
   and weights that lost to the best are removed, along with any weight file the
-  database does not reference and any leftover temporary upload.
+  database does not reference and any leftover temporary upload. The
+  `releases` table is a second reference set, so a published weight survives
+  even when training itself has dropped that round; release files the database
+  no longer points at are reconciled away.
 * Downloads open the file under the store lock and then stream from the open
-  handle, so a judgment that discards a file mid-download cannot truncate the
-  response.
+  handle, so a judgment or release switch that discards a file mid-download
+  cannot truncate the response. The fixed `/release` URL therefore serves new
+  bytes to new requests while every request already in flight finishes the
+  version it started.
 * One instance is assumed to serve one job. SQLite runs in WAL mode with a
   process-wide lock; that is enough for a single container. Running several
   replicas against one `DATA_DIR` is not supported.
+
+## Deployment with Docker Compose
+
+The fixed download address and all release state live inside the persistent
+named volume, so `docker compose up --build` is enough — no extra service or
+bucket is required:
+
+```bash
+docker compose up --build
+# deployment pulls the published weight from a stable address:
+curl -f http://localhost:8000/release -o model.pt
+curl -s http://localhost:8000/releases   # which round it is
+```
+
+Restarting the container (or recreating it) reattaches the same volume, so the
+published weight and its round remain downloadable, across training best
+refreshes, early stopping, and service restarts.
 
 ## Tests
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import sqlite3
 import threading
 import uuid
@@ -28,6 +29,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from .config import Settings
+
+RELEASE_ROW_ID = 1
+RELEASE_TMP_PREFIX = ".release-link-"
 
 
 def _utcnow() -> str:
@@ -77,6 +81,7 @@ class EarlyStopStore:
         self.settings = settings
         self.data_dir = settings.data_dir
         self.weights_dir = self.data_dir / "weights"
+        self.releases_dir = self.data_dir / "releases"
         self.db_path = self.data_dir / "early_stop.sqlite3"
         self._lock = threading.RLock()
         self.initialize()
@@ -86,6 +91,7 @@ class EarlyStopStore:
     def initialize(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.weights_dir.mkdir(parents=True, exist_ok=True)
+        self.releases_dir.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
@@ -110,6 +116,15 @@ class EarlyStopStore:
                     submitted_at TEXT NOT NULL,
                     reported_at TEXT,
                     decided_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS releases (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    round INTEGER NOT NULL,
+                    loss REAL NOT NULL,
+                    weight_path TEXT NOT NULL,
+                    original_filename TEXT,
+                    published_at TEXT NOT NULL
                 );
                 """
             )
@@ -163,7 +178,9 @@ class EarlyStopStore:
 
         The database is the source of truth: rounds after the stop point and
         weights that lost to the best are dropped, and any weight file the
-        database does not reference is an orphan from a crashed upload.
+        database does not reference is an orphan from a crashed upload.  The
+        published release is a second legitimate reference whose weight must be
+        kept even when training itself no longer retains that round.
         """
         orphan_candidates: list[Path] = []
         with self._lock, self._transaction() as conn:
@@ -198,12 +215,7 @@ class EarlyStopStore:
                     (row["round"],),
                 )
 
-            referenced = {
-                str(Path(row["weight_path"]))
-                for row in conn.execute(
-                    "SELECT weight_path FROM rounds WHERE weight_path IS NOT NULL"
-                )
-            }
+            referenced = self._referenced_weight_paths(conn)
             conn.execute(
                 "UPDATE job SET updated_at = ? WHERE id = 1", (_utcnow(),)
             )
@@ -211,9 +223,56 @@ class EarlyStopStore:
         for path in self.weights_dir.glob("round-*"):
             if str(path) not in referenced:
                 orphan_candidates.append(path)
-        # A process restart means every temporary upload is dead.
+        # A process restart means every temporary upload/link is dead.
         orphan_candidates.extend(self.weights_dir.glob(".upload-*"))
-        for path in set(orphan_candidates):
+        orphan_candidates.extend(self.releases_dir.glob(RELEASE_TMP_PREFIX + "*"))
+        self._purge(orphan_candidates, keep=referenced)
+        self._reconcile_release_dir()
+
+    def _referenced_weight_paths(self, conn: sqlite3.Connection) -> set[str]:
+        """Absolute paths the database still points at (training or release)."""
+        referenced = {
+            str(Path(row["weight_path"]))
+            for row in conn.execute(
+                "SELECT weight_path FROM rounds WHERE weight_path IS NOT NULL"
+            )
+        }
+        referenced.update(
+            str(Path(row["weight_path"]))
+            for row in conn.execute(
+                "SELECT weight_path FROM releases WHERE weight_path IS NOT NULL"
+            )
+        )
+        return referenced
+
+    def _purge(
+        self, candidates: list[Path], *, keep: set[str] | None = None
+    ) -> None:
+        """Unlink candidate files, honoring any extra references in ``keep``.
+
+        Deleting a path that another live reference still points at would break
+        that reference, so the release path is always protected even when the
+        training tables have already dropped a round.
+        """
+        protected = set(keep or ())
+        with self._connect() as conn:
+            protected.update(self._referenced_weight_paths(conn))
+        for path in set(candidates):
+            if str(path) in protected:
+                continue
+            _unlink(path)
+
+    def _reconcile_release_dir(self) -> None:
+        """Drop release files the database no longer publishes after a crash."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT weight_path FROM releases WHERE id = ?",
+                (RELEASE_ROW_ID,),
+            ).fetchone()
+            live = {str(Path(row["weight_path"]))} if row is not None else set()
+        for path in self.releases_dir.glob("*"):
+            if path.name.startswith(".") or str(path) in live:
+                continue
             _unlink(path)
 
     def _resume_decisions(self) -> None:
@@ -238,8 +297,7 @@ class EarlyStopStore:
                 return
             deleted: list[Path] = []
             self._decide_ready_rounds(conn, deleted)
-        for path in set(deleted):
-            _unlink(path)
+        self._purge(deleted)
 
     # --------------------------------------------------------------- helpers
 
@@ -271,11 +329,30 @@ class EarlyStopStore:
             "download_url": "/best",
         }
 
+    @staticmethod
+    def _release_json(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "round": int(row["round"]),
+            "loss": float(row["loss"]),
+            "published_at": row["published_at"],
+            "download_url": "/release",
+        }
+
+    def _release_row_locked(
+        self, conn: sqlite3.Connection
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM releases WHERE id = ?", (RELEASE_ROW_ID,)
+        ).fetchone()
+
     def _state(
         self,
         job: sqlite3.Row,
         pending_count: int,
         submitted_through: int,
+        release: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         stopped = job["stop_round"] is not None
         if stopped:
@@ -304,12 +381,17 @@ class EarlyStopStore:
             "best": self._best_json(job),
             "stop_round": job["stop_round"],
             "earliest_stop_round": job["stop_round"],
+            "release": release,
         }
 
     def _snapshot_locked(self, conn: sqlite3.Connection) -> dict[str, Any]:
         job = self._job(conn)
+        release = self._release_json(self._release_row_locked(conn))
         return self._state(
-            job, self._pending_count(conn), self._submitted_through(conn)
+            job,
+            self._pending_count(conn),
+            self._submitted_through(conn),
+            release,
         )
 
     # -------------------------------------------------------------- commands
@@ -521,8 +603,7 @@ class EarlyStopStore:
             snapshot = self._snapshot_locked(conn)
             recorded_loss = float(row["loss"]) if row["loss"] is not None else None
 
-        for path in set(deleted_paths):
-            _unlink(path)
+        self._purge(deleted_paths)
 
         snapshot["accepted"] = accepted
         snapshot["round"] = round_number
@@ -783,6 +864,210 @@ class EarlyStopStore:
                     meta=meta,
                 )
             return opened
+
+    # --------------------------------------------------------------- releases
+
+    def release_info(self) -> dict[str, Any]:
+        """Metadata of the currently published weight, or an empty marker."""
+        with self._lock, self._connect() as conn:
+            row = self._release_row_locked(conn)
+            if row is None:
+                return {
+                    "published": False,
+                    "release": None,
+                    "best_round": self._job(conn)["best_round"],
+                }
+            release = self._release_json(row)
+            assert release is not None
+            return {
+                "published": True,
+                "release": release,
+                "best_round": self._job(conn)["best_round"],
+            }
+
+    def publish_release(self, round_number: int) -> dict[str, Any]:
+        """Publish an accepted round through the fixed ``/release`` URL.
+
+        The gate only opens while the round is a decided, retained training
+        best.  Everything happens in one transaction, so a rejected or failed
+        publish leaves the previous release serving unchanged.  The release
+        keeps a hard link (never a content copy) to the weight, which is why a
+        round training later eliminates still survives until it is replaced;
+        replacing a release removes the previous link only when training has
+        already dropped that round, so at most one extra weight is retained.
+        """
+        if not isinstance(round_number, int) or isinstance(
+            round_number, bool
+        ) or round_number < 1:
+            raise EarlyStopError(
+                422, "invalid_round", "round must be a positive integer"
+            )
+
+        staged: Path | None = None
+        previous_path: Path | None = None
+        try:
+            with self._lock, self._transaction() as conn:
+                job = self._job(conn)
+                best_round = job["best_round"]
+                if best_round is None:
+                    raise EarlyStopError(
+                        409,
+                        "round_not_decided",
+                        "no round has been judged yet, so nothing can be released",
+                        round=round_number,
+                    )
+                if round_number != int(best_round):
+                    raise EarlyStopError(
+                        409,
+                        "release_round_not_best",
+                        f"round {round_number} is not the current best "
+                        f"(best round is {int(best_round)}); the release "
+                        "stays on the previously published weight",
+                        round=round_number,
+                        best_round=int(best_round),
+                    )
+
+                best_row = conn.execute(
+                    "SELECT * FROM rounds WHERE round = ?", (best_round,)
+                ).fetchone()
+                if best_row is None:  # pragma: no cover - best always has a row
+                    raise EarlyStopError(
+                        500,
+                        "weight_file_missing",
+                        "the current best round has no stored record",
+                        best_round=int(best_round),
+                    )
+                source_path = _path_or_none(best_row["weight_path"])
+                if source_path is None or not source_path.is_file():
+                    raise EarlyStopError(
+                        409,
+                        "weight_unavailable",
+                        "the current best weight file is not retained",
+                        best_round=int(best_round),
+                    )
+
+                existing = self._release_row_locked(conn)
+                if (
+                    existing is not None
+                    and int(existing["round"]) == round_number
+                ):
+                    # Re-publishing the live release is an idempotent no-op.
+                    snapshot = self._snapshot_locked(conn)
+                    snapshot["accepted"] = True
+                    snapshot["round"] = round_number
+                    snapshot["switched"] = False
+                    return snapshot
+
+                final_link = self._release_link_path(round_number, source_path)
+                staged = self.releases_dir / (
+                    RELEASE_TMP_PREFIX + uuid.uuid4().hex
+                )
+                self._link_weight(source_path, staged)
+                os.replace(staged, final_link)
+                staged = None
+
+                if existing is not None:
+                    previous_path = _path_or_none(existing["weight_path"])
+                conn.execute(
+                    """
+                    INSERT INTO releases
+                        (id, round, loss, weight_path,
+                         original_filename, published_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        round = excluded.round,
+                        loss = excluded.loss,
+                        weight_path = excluded.weight_path,
+                        original_filename = excluded.original_filename,
+                        published_at = excluded.published_at
+                    """,
+                    (
+                        RELEASE_ROW_ID,
+                        round_number,
+                        float(job["best_loss"]),
+                        str(final_link),
+                        best_row["original_filename"],
+                        _utcnow(),
+                    ),
+                )
+                conn.execute(
+                    "UPDATE job SET updated_at = ? WHERE id = 1", (_utcnow(),)
+                )
+                snapshot = self._snapshot_locked(conn)
+
+            # The switch is committed.  Reclaim the replaced link only when
+            # training no longer references it; an open download keeps reading
+            # the old bytes from its file descriptor regardless.
+            if previous_path is not None:
+                self._purge([previous_path])
+            snapshot["accepted"] = True
+            snapshot["round"] = round_number
+            snapshot["switched"] = True
+            return snapshot
+        finally:
+            if staged is not None:
+                _unlink(staged)
+
+    def release_weight(self) -> OpenedWeight:
+        """Open the currently published weight for streaming from the fixed URL."""
+        with self._lock, self._connect() as conn:
+            row = self._release_row_locked(conn)
+            if row is None:
+                raise EarlyStopError(
+                    404,
+                    "no_release",
+                    "no weight has been published yet",
+                )
+            path = _path_or_none(row["weight_path"])
+            handle = _open_quietly(path)
+            if handle is None:
+                raise EarlyStopError(
+                    500,
+                    "weight_file_missing",
+                    "the published weight file is missing",
+                    round=int(row["round"]),
+                )
+            try:
+                size = os.fstat(handle.fileno()).st_size
+            except OSError:
+                handle.close()
+                raise EarlyStopError(
+                    500, "weight_file_missing", "the published weight cannot be read"
+                )
+            filename = row["original_filename"] or (
+                f"release-round-{int(row['round'])}{path.suffix}"
+            )
+            return OpenedWeight(
+                round=int(row["round"]),
+                file=handle,
+                size=size,
+                filename=filename,
+                meta={
+                    "release_round": int(row["round"]),
+                    "release_loss": float(row["loss"]),
+                    "published_at": row["published_at"],
+                },
+            )
+
+    def _release_link_path(
+        self, round_number: int, source: Path
+    ) -> Path:
+        return self.releases_dir / (
+            f"round-{round_number:08d}-{uuid.uuid4().hex}{source.suffix}"
+        )
+
+    @staticmethod
+    def _link_weight(source: Path, dest: Path) -> None:
+        """Create a hard link, falling back to a same-filesystem rename copy.
+
+        A hard link shares the inode, so publishing does not duplicate the
+        weight content and deleting either name leaves the other intact.  The
+        fallback only runs on filesystems without hard-link support.
+        """
+        try:
+            os.link(source, dest)
+        except OSError:
+            shutil.copyfile(source, dest)
 
 
 # ------------------------------------------------------------------ utilities

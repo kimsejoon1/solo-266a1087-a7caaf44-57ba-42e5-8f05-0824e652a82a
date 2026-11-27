@@ -190,6 +190,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
         return _weight_response(store.best_weight(upto_round=upto_round))
 
+    # -------------------------------------------------------------- releases
+
+    @app.get("/releases", tags=["release"])
+    def release_info() -> dict[str, Any]:
+        """Metadata of the weight currently published at the fixed URL."""
+        return store.release_info()
+
+    @app.post("/releases", tags=["release"])
+    async def publish_release(request: Request) -> dict[str, Any]:
+        """Publish an accepted round to the fixed ``/release`` download URL.
+
+        The maintainer submits the round they have accepted.  It is published
+        only while it is still the current training best; otherwise the request
+        is rejected and the previously published weight keeps serving.  Accepts
+        a JSON body such as ``{"round": 3}``, form fields, or ``?round=3``.
+        """
+        round_number = await _round_payload(request)
+        return await run_in_threadpool(store.publish_release, round_number)
+
+    @app.get("/release", tags=["release"])
+    def download_release() -> StreamingResponse:
+        """Download the currently published weight from a stable URL.
+
+        The URL never changes; switching the release only changes which weight
+        it returns.  A download already in progress keeps reading the version
+        that was current when it started, even across a switch.
+        """
+        return _weight_response(store.release_weight())
+
     # -------------------------------------------------------------- validator
 
     @app.get("/weights", tags=["validator"])
@@ -271,6 +300,55 @@ async def _loss_payload(request: Request) -> LossReport:
             "a report needs an integer round and a finite numeric loss",
             details=_safe_errors(exc),
         ) from exc
+
+
+async def _round_payload(request: Request) -> int:
+    """Extract a round number from a JSON body, form fields, or query params."""
+    body_values: dict[str, Any] = {}
+    content_type = request.headers.get("content-type", "")
+    if "json" in content_type:
+        try:
+            raw = await request.json()
+        except Exception as exc:
+            raise EarlyStopError(
+                422, "invalid_request", "request body is not valid JSON"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise EarlyStopError(422, "invalid_request", "JSON body must be an object")
+        body_values = raw
+    elif "form" in content_type:
+        form = await request.form()
+        body_values = {
+            key: value
+            for key, value in form.items()
+            if not isinstance(value, UploadFile)
+        }
+        await form.close()
+
+    found, value = _pick(body_values, ROUND_KEYS)
+    if not found:
+        found, value = _pick(request.query_params, ROUND_KEYS)
+    if not found:
+        raise EarlyStopError(
+            422,
+            "invalid_round",
+            "a release request needs an integer round",
+        )
+    if isinstance(value, bool):
+        raise EarlyStopError(
+            422, "invalid_round", "round must be an integer, not a boolean"
+        )
+    try:
+        round_number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise EarlyStopError(
+            422, "invalid_round", f"round must be an integer, got {value!r}"
+        ) from exc
+    if round_number < 1:
+        raise EarlyStopError(
+            422, "invalid_round", "round must be a positive integer"
+        )
+    return round_number
 
 
 def _pick_upload(form: Any) -> UploadFile | None:
@@ -378,6 +456,9 @@ def _weight_response(weight: OpenedWeight) -> StreamingResponse:
         headers["X-Best-Loss"] = repr(meta["best_loss"])
         if meta.get("stop_round") is not None:
             headers["X-Stop-Round"] = str(meta["stop_round"])
+    if "release_round" in meta:
+        headers["X-Release-Round"] = str(meta["release_round"])
+        headers["X-Release-Loss"] = repr(meta["release_loss"])
     return StreamingResponse(
         _iter_file(weight.file),
         media_type="application/octet-stream",
